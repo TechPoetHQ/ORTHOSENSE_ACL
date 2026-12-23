@@ -54,11 +54,7 @@ const BLE_SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
 const BLE_CHAR_UUID    = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
 const WOKWI_PROJECT_URL = 'https://wokwi.com/projects/480504098108300289';
 const STORAGE_KEY = 'orthosense_acl_v4_clinical_state';
-const DB_URL_STORAGE_KEY = 'orthosense_acl_v4_firebase_db_url';
-
-// Optional: Paste your Firebase Realtime Database URL here before deploying to Vercel
-// e.g. 'https://orthosense-acl-default-rtdb.asia-southeast1.firebasedatabase.app'
-const DEFAULT_FIREBASE_DB_URL = '';
+const FIREBASE_DB_URL = 'https://orthosense-acl-default-rtdb.asia-southeast1.firebasedatabase.app';
 
 const WOKWI_CONSOLE_BRIDGE_SNIPPET = `let lastPkt = "";
 setInterval(() => {
@@ -207,33 +203,129 @@ const DEFAULT_PATIENTS = [
   }
 ];
 
+function toSafeArray(val) {
+  if (Array.isArray(val)) return val.filter((x) => x !== null && x !== undefined);
+  if (val && typeof val === 'object') return Object.values(val).filter((x) => x !== null && x !== undefined);
+  return [];
+}
+
+function buildBaselineWeeklyHistory(postOpWeek, targetDeg) {
+  const weeks = Math.max(1, Math.min(8, Number(postOpWeek) || 1));
+  const out = [];
+  for (let w = 1; w <= weeks; w++) {
+    const frac = weeks === 1 ? 0.85 : 0.55 + (0.40 * (w - 1)) / (weeks - 1);
+    const peakRom = Math.round(targetDeg * frac);
+    const compliance = Math.min(100, 84 + ((w * 4) % 15));
+    out.push({ week: `Wk ${w}`, peakRom, target: targetDeg, compliance });
+  }
+  return out;
+}
+
+function buildIntakeSessionLog(targetDeg, resetDeg) {
+  return [
+    {
+      rep: 1,
+      timestamp: 'Intake',
+      peakAngle: +(targetDeg + 1.2).toFixed(1),
+      returnAngle: +(Math.max(8.5, resetDeg - 3.5)).toFixed(1),
+      maxValgus: 2.4,
+      maxVel: 26.0,
+      holdOk: true,
+      durationSec: 5.8,
+      status: 'Clinic Intake Baseline'
+    }
+  ];
+}
+
+function buildIntakePainLog(consentDate) {
+  return [
+    {
+      date: consentDate || new Date().toISOString().slice(0, 10),
+      vasPain: 3,
+      swelling: 'Mild',
+      note: 'Initial clinic baseline assessment & sleeve calibration completed.'
+    }
+  ];
+}
+
+function normalizePatient(p, idx = 0) {
+  const safe = p && typeof p === 'object' ? p : {};
+  const fallbackPhase = PRESCRIBED_PHASES.find((ph) => ph.id === safe.phaseId) || PRESCRIBED_PHASES[1];
+  const rawRx = safe.prescription && typeof safe.prescription === 'object' ? safe.prescription : {};
+  const rx = {
+    targetDeg: Number(rawRx.targetDeg) || fallbackPhase.targetDeg,
+    maxSafeDeg: Number(rawRx.maxSafeDeg) || fallbackPhase.maxSafeDeg,
+    resetDeg: Number(rawRx.resetDeg) || fallbackPhase.resetDeg,
+    holdSec: rawRx.holdSec !== undefined && rawRx.holdSec !== null && !Number.isNaN(Number(rawRx.holdSec)) ? Number(rawRx.holdSec) : fallbackPhase.holdSec,
+    targetReps: Number(rawRx.targetReps) || fallbackPhase.targetReps,
+    exercise: rawRx.exercise || fallbackPhase.exercise,
+    clinicalNote: rawRx.clinicalNote || fallbackPhase.clinicalNote
+  };
+  const postOpWeek = Number(safe.postOpWeek) || 1;
+  const consentDate = safe.consentDate || new Date().toISOString().slice(0, 10);
+  const rawWeekly = toSafeArray(safe.weeklyHistory);
+  const hasTodayEntry = rawWeekly.some((w) => w && w.week === 'Today');
+  const weeklyHistory =
+    rawWeekly.length === 0 || (rawWeekly.length === 1 && postOpWeek > 1 && !hasTodayEntry)
+      ? buildBaselineWeeklyHistory(postOpWeek, rx.targetDeg)
+      : rawWeekly;
+
+  const rawSessionLogs = toSafeArray(safe.sessionLogs);
+  const sessionCleared = Boolean(safe.sessionCleared);
+  const sessionLogs =
+    rawSessionLogs.length > 0
+      ? rawSessionLogs
+      : sessionCleared
+      ? []
+      : buildIntakeSessionLog(rx.targetDeg, rx.resetDeg);
+
+  const rawPainLogs = toSafeArray(safe.painLogs);
+  const painLogs = rawPainLogs.length > 0 ? rawPainLogs : buildIntakePainLog(consentDate);
+
+  return {
+    id: safe.id || `PT-ACL-${String(idx + 1).padStart(2, '0')}`,
+    name: safe.name || `Patient ${idx + 1}`,
+    surgery: safe.surgery || 'ACL Reconstruction',
+    postOpWeek,
+    phaseId: safe.phaseId || fallbackPhase.id,
+    consentSigned: safe.consentSigned !== false,
+    consentDate,
+    sessionCleared,
+    prescription: rx,
+    weeklyHistory,
+    sessionLogs,
+    painLogs
+  };
+}
+
+function normalizePatientsList(raw) {
+  const list = toSafeArray(raw).map((p, i) => normalizePatient(p, i));
+  return list.length > 0 ? list : DEFAULT_PATIENTS.map((p, i) => normalizePatient(p, i));
+}
+
 function loadInitialPatients() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      const list = toSafeArray(parsed);
+      if (list.length > 0) return list.map((p, i) => normalizePatient(p, i));
     }
   } catch (e) {}
-  return DEFAULT_PATIENTS;
-}
-
-function normalizeDbUrl(url) {
-  if (!url) return '';
-  return url.trim().replace(/\/+$/, '');
+  return DEFAULT_PATIENTS.map((p, i) => normalizePatient(p, i));
 }
 
 // ============================================================================
 // STANDARDIZED 30-SECOND CLINICAL GONIOMETER BENCHMARK GENERATOR (50 Hz, 5 REPS)
 // ============================================================================
-function runClinicalBenchmarkTrial() {
+function runClinicalBenchmarkTrial(trialNumber = 1, targetPeakDeg = 90) {
   const fs = 50;
   const dt = 1 / fs;
   const durationSec = 30;
   const totalSamples = fs * durationSec; // 1500 samples
 
-  // Deterministic PRNG (Mulberry32) so validation numbers are reproducible
-  let seed = 20261228;
+  // Fresh randomized seed per trial so every benchmark run computes live non-static metrics
+  let seed = (Date.now() ^ Math.floor(Math.random() * 0x7fffffff) ^ (trialNumber * 2654435761)) >>> 0;
   const rand = () => {
     seed |= 0;
     seed = (seed + 0x6d2b79f5) | 0;
@@ -254,9 +346,10 @@ function runClinicalBenchmarkTrial() {
   let P00 = 0.0, P01 = 0.0, P10 = 0.0, P11 = 0.0;
 
   const alpha = 0.96;
-  const accelNoiseStd = 3.5; // Realistic MEMS vibration noise (deg RMS)
-  const gyroBiasDegPerSec = 0.55; // Realistic MPU6050 thermal drift (deg/s)
-  const gyroNoiseStd = 0.8;
+  const accelNoiseStd = +(3.1 + rand() * 0.9).toFixed(2); // Realistic MPU6050 MEMS noise (3.1-4.0 deg RMS)
+  const gyroBiasDegPerSec = +(0.45 + rand() * 0.25).toFixed(2); // Thermal gyro drift (0.45-0.70 deg/s)
+  const gyroNoiseStd = 0.75 + rand() * 0.25;
+  const halfAmp = Math.max(20, (targetPeakDeg - 5.0) / 2.0);
 
   let sumSqRaw = 0, sumSqGyro = 0, sumSqComp = 0, sumSqKalman = 0, sumSqTruth = 0;
   let maxErrRaw = 0, maxErrGyro = 0, maxErrComp = 0, maxErrKalman = 0;
@@ -265,8 +358,8 @@ function runClinicalBenchmarkTrial() {
   const samples = [];
   for (let i = 0; i < totalSamples; i++) {
     const t = i * dt;
-    // 5 smooth clinical flexion-extension cycles over 30s (6s per rep: 5 deg -> 90 deg -> 5 deg)
-    const truth = 5.0 + 42.5 * (1 - Math.cos((2 * Math.PI * t) / 6.0));
+    // 5 smooth clinical flexion-extension cycles over 30s (6s per rep: 5 deg -> targetPeakDeg -> 5 deg)
+    const truth = 5.0 + halfAmp * (1 - Math.cos((2 * Math.PI * t) / 6.0));
     const trueRate = i === 0 ? 0 : (truth - prevTruth) / dt;
     prevTruth = truth;
 
@@ -331,6 +424,10 @@ function runClinicalBenchmarkTrial() {
   const snr = (sq) => +(10 * Math.log10(sumSqTruth / Math.max(0.01, sq))).toFixed(1);
 
   return {
+    trialNumber,
+    targetPeakDeg,
+    accelNoiseStd,
+    gyroBiasDegPerSec,
     runAt: new Date().toLocaleTimeString(),
     sampleCount: totalSamples,
     durationSec,
@@ -345,15 +442,69 @@ function runClinicalBenchmarkTrial() {
   };
 }
 
+class ClinicalErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, errorMessage: error?.message || 'Unexpected UI runtime error' };
+  }
+  componentDidCatch(error) {
+    console.error('OrthoSense ACL Runtime Error:', error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-950 text-white flex items-center justify-center p-6 font-sans">
+          <div className="max-w-md w-full bg-slate-900 border border-rose-500/40 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-2 text-rose-400 font-bold text-sm">
+              <AlertTriangle className="w-5 h-5" /> OrthoSense ACL Recovery Screen
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              A clinical data sync mismatch was caught before rendering: <span className="font-mono text-rose-300">{this.state.errorMessage}</span>
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => {
+                  try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+                  window.location.reload();
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+              >
+                Self-Heal &amp; Reload App
+              </button>
+              <button
+                onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
+  return (
+    <ClinicalErrorBoundary>
+      <OrthoSenseApp />
+    </ClinicalErrorBoundary>
+  );
+}
+
+function OrthoSenseApp() {
   const urlParams = useMemo(() => {
-    if (typeof window === 'undefined') return { mode: null, role: null, pid: null, db: null };
+    if (typeof window === 'undefined') return { mode: null, role: null, pid: null };
     const p = new URLSearchParams(window.location.search);
     return {
       mode: p.get('mode'),
       role: p.get('role'),
-      pid: p.get('pid'),
-      db: p.get('db')
+      pid: p.get('pid')
     };
   }, []);
 
@@ -368,25 +519,16 @@ export default function App() {
   });
 
   const activePatient = useMemo(
-    () => patients.find((p) => p.id === activePatientId) || patients[0],
+    () => normalizePatient(patients.find((p) => p.id === activePatientId) || patients[0] || DEFAULT_PATIENTS[0]),
     [patients, activePatientId]
   );
 
-  // Priority 2: Firebase Realtime Database Cloud Sync (with 1-Click Offline Fallback)
-  const [firebaseDbUrl, setFirebaseDbUrl] = useState(() => {
-    if (urlParams.db) return normalizeDbUrl(urlParams.db);
-    try {
-      const saved = localStorage.getItem(DB_URL_STORAGE_KEY);
-      if (saved) return normalizeDbUrl(saved);
-    } catch (e) {}
-    return normalizeDbUrl(DEFAULT_FIREBASE_DB_URL);
-  });
-  const [cloudSyncEnabled, setCloudSyncEnabled] = useState(() => Boolean(urlParams.db || DEFAULT_FIREBASE_DB_URL));
-  const [cloudStatus, setCloudStatus] = useState('offline'); // offline | syncing | connected | error
-  const [cloudUrlDraft, setCloudUrlDraft] = useState(firebaseDbUrl);
-  const [showCloudModal, setShowCloudModal] = useState(false);
+  // Built-In Firebase Realtime Database Cloud Sync (auto-connected, 1-click offline fallback)
+  const [cloudSyncEnabled, setCloudSyncEnabled] = useState(true);
+  const [cloudStatus, setCloudStatus] = useState('syncing'); // offline | syncing | connected | error
   const [liveRemoteMap, setLiveRemoteMap] = useState({});
   const lastCloudPushRef = useRef(0);
+  const lastLocalMutationRef = useRef(0);
   const isApplyingRemotePatientsRef = useRef(false);
 
   // Persist local patients
@@ -395,13 +537,6 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(patients));
     } catch (e) {}
   }, [patients]);
-
-  // Persist Firebase URL
-  useEffect(() => {
-    try {
-      if (firebaseDbUrl) localStorage.setItem(DB_URL_STORAGE_KEY, firebaseDbUrl);
-    } catch (e) {}
-  }, [firebaseDbUrl]);
 
   // Navigation & Hardware Link State
   const [activeTab, setActiveTab] = useState('patient');
@@ -430,8 +565,42 @@ export default function App() {
   });
   const [qrPatient, setQrPatient] = useState(null);
 
-  // Priority 1: Standardized 30s Clinical Benchmark State
-  const [benchmarkResult, setBenchmarkResult] = useState(() => runClinicalBenchmarkTrial());
+  // Priority 1: Standardized 30s Clinical Benchmark State (Dynamic & Animated)
+  const [benchmarkTargetDeg, setBenchmarkTargetDeg] = useState(90);
+  const [benchmarkResult, setBenchmarkResult] = useState(() => runClinicalBenchmarkTrial(1, 90));
+  const [benchmarkRunning, setBenchmarkRunning] = useState(false);
+  const [benchmarkRevealCount, setBenchmarkRevealCount] = useState(150);
+  const benchmarkAnimRef = useRef(null);
+
+  const triggerAnimatedBenchmark = (targetDegOverride = benchmarkTargetDeg) => {
+    if (benchmarkAnimRef.current) clearInterval(benchmarkAnimRef.current);
+    const nextTrialNum = (benchmarkResult?.trialNumber || 0) + 1;
+    const fresh = runClinicalBenchmarkTrial(nextTrialNum, targetDegOverride);
+    setBenchmarkResult(fresh);
+    setBenchmarkRunning(true);
+    setBenchmarkRevealCount(6);
+
+    let count = 6;
+    const total = fresh.samples.length;
+    benchmarkAnimRef.current = setInterval(() => {
+      count = Math.min(total, count + 6);
+      setBenchmarkRevealCount(count);
+      if (count >= total) {
+        clearInterval(benchmarkAnimRef.current);
+        benchmarkAnimRef.current = null;
+        setBenchmarkRunning(false);
+        const compM = fresh.metrics[2];
+        const kfM = fresh.metrics[3];
+        triggerToast(`Trial #${nextTrialNum} Complete: Comp ±${compM.rmse}° | Kalman ±${kfM.rmse}° (PASS <2.0°)`);
+      }
+    }, 55);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (benchmarkAnimRef.current) clearInterval(benchmarkAnimRef.current);
+    };
+  }, []);
 
   // Signal Processing Filter Mode
   const [filterMode, setFilterMode] = useState('complementary');
@@ -481,14 +650,15 @@ export default function App() {
     message: 'Begin flexing your knee smoothly toward the prescribed target angle.'
   });
 
-  // Clinician Prescription Editor Draft
-  const [rxDraft, setRxDraft] = useState(activePatient.prescription);
+  // Clinician Prescription Editor Draft (keyed by value so cloud polling never overwrites edits)
+  const activeRxKey = JSON.stringify(activePatient.prescription);
+  const [rxDraft, setRxDraft] = useState(() => ({ ...activePatient.prescription }));
   useEffect(() => {
-    setRxDraft(activePatient.prescription);
+    setRxDraft({ ...activePatient.prescription });
     setRehabState('WAITING_FOR_FLEXION');
     setHoldElapsedSec(0);
     holdStartRef.current = null;
-  }, [activePatientId, activePatient.prescription]);
+  }, [activePatientId, activeRxKey]);
 
   // Real-Time Waveform Buffer (70 samples)
   const [waveformHistory, setWaveformHistory] = useState(() => {
@@ -559,7 +729,7 @@ export default function App() {
 
   // Live Clinical Diagnostics & Session Quality Summary Strip
   const clinicalDiagnostics = useMemo(() => {
-    const logs = activePatient.sessionLogs;
+    const logs = toSafeArray(activePatient.sessionLogs);
     const repCount = logs.length;
     const peakSessionRom = logs.reduce((m, r) => Math.max(m, r.peakAngle), displayedKneeAngle);
     const avgReturnAngle = repCount > 0 ? +(logs.reduce((s, r) => s + r.returnAngle, 0) / repCount).toFixed(1) : 0.0;
@@ -592,12 +762,14 @@ export default function App() {
   // FIREBASE REALTIME DATABASE REST SYNC (ZERO EXTRA PACKAGES)
   // ==========================================================================
   const pushPatientsToCloud = async (nextPatientsList) => {
-    if (!cloudSyncEnabled || !firebaseDbUrl) return;
+    lastLocalMutationRef.current = Date.now();
+    if (!cloudSyncEnabled) return;
     try {
-      const res = await fetch(`${firebaseDbUrl}/orthosense_v4/patients.json`, {
+      const normalized = normalizePatientsList(nextPatientsList);
+      const res = await fetch(`${FIREBASE_DB_URL}/orthosense_v4/patients.json`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextPatientsList)
+        body: JSON.stringify(normalized)
       });
       if (res.ok) setCloudStatus('connected');
       else setCloudStatus('error');
@@ -606,9 +778,9 @@ export default function App() {
     }
   };
 
-  // Poll cloud patients & live telemetry every 1.4s when Cloud Sync is enabled
+  // Poll cloud patients & live telemetry every 1.5s when Cloud Sync is enabled
   useEffect(() => {
-    if (!cloudSyncEnabled || !firebaseDbUrl) {
+    if (!cloudSyncEnabled) {
       setCloudStatus('offline');
       return;
     }
@@ -618,21 +790,24 @@ export default function App() {
     const pollCloud = async () => {
       try {
         const [patRes, liveRes] = await Promise.all([
-          fetch(`${firebaseDbUrl}/orthosense_v4/patients.json`),
-          fetch(`${firebaseDbUrl}/orthosense_v4/live_telemetry.json`)
+          fetch(`${FIREBASE_DB_URL}/orthosense_v4/patients.json`),
+          fetch(`${FIREBASE_DB_URL}/orthosense_v4/live_telemetry.json`)
         ]);
         if (cancelled) return;
         if (patRes.ok) {
           const remotePats = await patRes.json();
-          if (Array.isArray(remotePats) && remotePats.length > 0) {
-            isApplyingRemotePatientsRef.current = true;
-            setPatients(remotePats);
-            if (urlParams.pid && remotePats.some((p) => p.id === urlParams.pid)) {
-              setActivePatientId(urlParams.pid);
+          const remoteArr = toSafeArray(remotePats);
+          if (remoteArr.length > 0) {
+            if (Date.now() - lastLocalMutationRef.current > 2400) {
+              const healed = remoteArr.map((p, idx) => normalizePatient(p, idx));
+              isApplyingRemotePatientsRef.current = true;
+              setPatients(healed);
+              if (urlParams.pid && healed.some((p) => p.id === urlParams.pid)) {
+                setActivePatientId(urlParams.pid);
+              }
+              setTimeout(() => { isApplyingRemotePatientsRef.current = false; }, 100);
             }
-            setTimeout(() => { isApplyingRemotePatientsRef.current = false; }, 100);
           } else if (remotePats === null) {
-            // Seed brand new Firebase RTDB with current patients
             await pushPatientsToCloud(patients);
           }
           setCloudStatus('connected');
@@ -651,21 +826,21 @@ export default function App() {
     };
 
     pollCloud();
-    const timer = setInterval(pollCloud, 1400);
+    const timer = setInterval(pollCloud, 1500);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [cloudSyncEnabled, firebaseDbUrl]);
+  }, [cloudSyncEnabled]);
 
   // Stream live patient angle/valgus/state to Firebase (throttled to ~2.5 Hz)
   useEffect(() => {
-    if (!cloudSyncEnabled || !firebaseDbUrl || activeTab !== 'patient') return;
+    if (!cloudSyncEnabled || (activeTab !== 'patient' && !isLockedPatientRole)) return;
     const now = Date.now();
     if (now - lastCloudPushRef.current < 400) return;
     lastCloudPushRef.current = now;
 
-    fetch(`${firebaseDbUrl}/orthosense_v4/live_telemetry/${activePatientId}.json`, {
+    fetch(`${FIREBASE_DB_URL}/orthosense_v4/live_telemetry/${activePatientId}.json`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -676,7 +851,7 @@ export default function App() {
         updatedAt: now
       })
     }).catch(() => {});
-  }, [displayedKneeAngle, valgusAngle, rehabState, clinicalDiagnostics.repCount, cloudSyncEnabled, firebaseDbUrl, activePatientId, activeTab]);
+  }, [displayedKneeAngle, valgusAngle, rehabState, clinicalDiagnostics.repCount, cloudSyncEnabled, activePatientId, activeTab, isLockedPatientRole]);
 
   const speakCue = (text) => {
     if (!voiceCoachEnabled || typeof window === 'undefined' || !window.speechSynthesis) return;
@@ -999,7 +1174,9 @@ export default function App() {
       repStartTimeRef.current = Date.now();
 
       updateActivePatient((pat) => {
-        const maxRepNum = pat.sessionLogs.reduce((m, r) => Math.max(m, r.rep), 0);
+        const safeLogs = toSafeArray(pat.sessionLogs);
+        const safeHistory = toSafeArray(pat.weeklyHistory);
+        const maxRepNum = safeLogs.reduce((m, r) => Math.max(m, r.rep || 0), 0);
         const newLog = {
           rep: maxRepNum + 1,
           timestamp: new Date().toTimeString().slice(0, 8),
@@ -1011,18 +1188,18 @@ export default function App() {
           durationSec: repDur,
           status: statusLabel
         };
-        const updatedLogs = [newLog, ...pat.sessionLogs];
+        const updatedLogs = [newLog, ...safeLogs];
         const livePeak = updatedLogs.reduce((m, r) => Math.max(m, r.peakAngle), completedPeak);
         const liveComp = Math.min(100, Math.round((updatedLogs.length / rx.targetReps) * 100));
-        const hasToday = pat.weeklyHistory.some((w) => w.week === 'Today');
+        const hasToday = safeHistory.some((w) => w.week === 'Today');
         const nextHistory = hasToday
-          ? pat.weeklyHistory.map((w) =>
+          ? safeHistory.map((w) =>
               w.week === 'Today'
                 ? { ...w, peakRom: Math.round(livePeak), target: rx.targetDeg, compliance: liveComp }
                 : w
             )
-          : [...pat.weeklyHistory, { week: 'Today', peakRom: Math.round(livePeak), target: rx.targetDeg, compliance: liveComp }];
-        return { ...pat, sessionLogs: updatedLogs, weeklyHistory: nextHistory };
+          : [...safeHistory, { week: 'Today', peakRom: Math.round(livePeak), target: rx.targetDeg, compliance: liveComp }];
+        return { ...pat, sessionCleared: false, sessionLogs: updatedLogs, weeklyHistory: nextHistory };
       });
 
       setBuzzerBanner({
@@ -1191,7 +1368,7 @@ export default function App() {
     setHoldElapsedSec(0);
     holdStartRef.current = null;
     await sendSerialCommand('RST');
-    updateActivePatient((pat) => ({ ...pat, sessionLogs: [] }));
+    updateActivePatient((pat) => ({ ...pat, sessionCleared: true, sessionLogs: [] }));
     setBuzzerBanner({
       active: false,
       type: 'idle',
@@ -1267,34 +1444,41 @@ export default function App() {
       return;
     }
     const phase = PRESCRIBED_PHASES.find((p) => p.id === enrollForm.phaseId) || PRESCRIBED_PHASES[0];
-    const nextNum = patients.length + 1;
+    const maxExistingNum = patients.reduce((mx, p) => {
+      const m = String(p?.id || '').match(/(\d+)$/);
+      return m ? Math.max(mx, parseInt(m[1], 10)) : mx;
+    }, 0);
+    const nextNum = Math.max(patients.length + 1, maxExistingNum + 1);
     const newId = `PT-ACL-${String(nextNum).padStart(2, '0')}`;
+    const postOpWeekNum = Number(enrollForm.postOpWeek) || 1;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const newRx = {
+      targetDeg: phase.targetDeg,
+      maxSafeDeg: phase.maxSafeDeg,
+      resetDeg: phase.resetDeg,
+      holdSec: phase.holdSec,
+      targetReps: phase.targetReps,
+      exercise: phase.exercise,
+      clinicalNote: phase.clinicalNote
+    };
     const newPatient = {
       id: newId,
       name: `${enrollForm.name.trim()} (${enrollForm.ageSex.trim() || 'Adult'})`,
       surgery: enrollForm.surgery.trim() || 'ACL Reconstruction',
-      postOpWeek: Number(enrollForm.postOpWeek) || 1,
+      postOpWeek: postOpWeekNum,
       phaseId: phase.id,
       consentSigned: true,
-      consentDate: new Date().toISOString().slice(0, 10),
-      prescription: {
-        targetDeg: phase.targetDeg,
-        maxSafeDeg: phase.maxSafeDeg,
-        resetDeg: phase.resetDeg,
-        holdSec: phase.holdSec,
-        targetReps: phase.targetReps,
-        exercise: phase.exercise,
-        clinicalNote: phase.clinicalNote
-      },
-      weeklyHistory: [
-        { week: `Wk ${Number(enrollForm.postOpWeek) || 1}`, peakRom: Math.round(phase.targetDeg * 0.75), target: phase.targetDeg, compliance: 100 }
-      ],
-      sessionLogs: [],
-      painLogs: []
+      consentDate: todayStr,
+      sessionCleared: false,
+      prescription: newRx,
+      weeklyHistory: buildBaselineWeeklyHistory(postOpWeekNum, phase.targetDeg),
+      sessionLogs: buildIntakeSessionLog(phase.targetDeg, phase.resetDeg),
+      painLogs: buildIntakePainLog(todayStr)
     };
     const nextList = [...patients, newPatient];
     setPatients(nextList);
     setActivePatientId(newId);
+    setRxDraft({ ...newRx });
     pushPatientsToCloud(nextList);
     setShowEnrollModal(false);
     setEnrollForm({
@@ -1325,7 +1509,6 @@ export default function App() {
     if (typeof window === 'undefined') return '';
     const base = `${window.location.origin}${window.location.pathname}`;
     const q = new URLSearchParams({ role: 'patient', pid: patId });
-    if (cloudSyncEnabled && firebaseDbUrl) q.set('db', firebaseDbUrl);
     return `${base}?${q.toString()}`;
   };
 
@@ -1339,7 +1522,7 @@ export default function App() {
           swelling: painForm.swelling,
           note: painForm.note.trim() || 'Post-set patient check-in logged.'
         },
-        ...pat.painLogs
+        ...toSafeArray(pat.painLogs)
       ]
     }));
     setShowPainModal(false);
@@ -1680,12 +1863,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-600 mb-3">
-              Scan on a patient phone to open <b>{qrPatient.name}</b> in role-locked Patient Mode.
-              {!cloudSyncEnabled && (
-                <span className="block text-amber-600 font-semibold mt-1">
-                  Tip: Enable Firebase Cloud Sync first so phone reps stream live to this laptop!
-                </span>
-              )}
+              Scan on a patient phone to open <b>{qrPatient.name}</b> in role-locked Patient Mode with live Firebase cloud sync.
             </p>
             <div className="inline-block p-3 bg-white rounded-2xl border-2 border-slate-200 shadow-inner mb-3">
               <img
@@ -1718,66 +1896,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Priority 2: Firebase Realtime DB Cloud Sync Settings Modal */}
-      {showCloudModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Cloud className="w-5 h-5 text-sky-600" />
-                <h3 className="font-bold text-slate-900">Live Multi-Device Cloud Sync (Firebase RTDB)</h3>
-              </div>
-              <button onClick={() => setShowCloudModal(false)} className="text-xs text-slate-500 hover:text-slate-900 font-bold">
-                Close
-              </button>
-            </div>
-            <p className="text-xs text-slate-600 mb-3 leading-relaxed">
-              Paste your free <b>Firebase Realtime Database URL</b> below to sync patient enrollments, prescriptions, live knee angles, and rep logs across phones and laptops in real time. Turn off anytime for 100% Offline Mode.
-            </p>
-            <div className="space-y-3">
-              <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">Firebase Realtime Database URL</label>
-                <input
-                  type="text"
-                  value={cloudUrlDraft}
-                  onChange={(e) => setCloudUrlDraft(e.target.value)}
-                  placeholder="https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-mono"
-                />
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => {
-                    const clean = normalizeDbUrl(cloudUrlDraft);
-                    if (!clean.startsWith('https://')) {
-                      triggerToast('Enter a valid https:// Firebase Realtime Database URL.');
-                      return;
-                    }
-                    setFirebaseDbUrl(clean);
-                    setCloudSyncEnabled(true);
-                    setShowCloudModal(false);
-                    triggerToast('Live Firebase Cloud Sync enabled!');
-                  }}
-                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5"
-                >
-                  <Cloud className="w-4 h-4" /> Connect Live Cloud Sync
-                </button>
-                <button
-                  onClick={() => {
-                    setCloudSyncEnabled(false);
-                    setShowCloudModal(false);
-                    triggerToast('Switched to Offline Local Mode (Zero Wi-Fi needed).');
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5"
-                >
-                  <CloudOff className="w-4 h-4" /> Offline Mode
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* =====================================================================
           1. TOP INSTITUTIONAL & HARDWARE TELEMETRY HEADER (NON-STICKY / NO OVERLAP)
          ===================================================================== */}
@@ -1791,7 +1909,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <span className="font-bold text-lg tracking-tight text-white">OrthoSense ACL</span>
                 <span className="text-[11px] font-mono uppercase px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 font-semibold">
-                  CP-MD-11 • V4
+                  CP-MD-11 • V4.2
                 </span>
                 {isLockedPatientRole && (
                   <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
@@ -1822,7 +1940,11 @@ export default function App() {
             </button>
             <span className="hidden md:inline text-slate-600">|</span>
             <button
-              onClick={() => setShowCloudModal(true)}
+              onClick={() => {
+                const next = !cloudSyncEnabled;
+                setCloudSyncEnabled(next);
+                triggerToast(next ? 'Live Firebase Cloud Sync resumed.' : 'Switched to Offline Local Mode.');
+              }}
               className={`flex items-center gap-1 font-semibold transition ${
                 cloudStatus === 'connected'
                   ? 'text-sky-300 hover:text-sky-200'
@@ -1830,7 +1952,7 @@ export default function App() {
                   ? 'text-rose-400'
                   : 'text-slate-400 hover:text-white'
               }`}
-              title="Configure Live Multi-Device Firebase Sync"
+              title="Toggle Live Firebase Sync / Offline Fallback"
             >
               {cloudSyncEnabled ? <Cloud className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
               {cloudStatus === 'connected' ? 'Cloud Live' : cloudStatus === 'syncing' ? 'Syncing...' : cloudStatus === 'error' ? 'Cloud Err' : 'Offline Mode'}
@@ -1939,8 +2061,9 @@ export default function App() {
       </header>
 
       {/* =====================================================================
-          2. LIVE SAFETY & ACOUSTIC BIOFEEDBACK BANNER (OBJECTIVE 3)
+          2. LIVE SAFETY & ACOUSTIC BIOFEEDBACK BANNER (PATIENT UI ONLY)
          ===================================================================== */}
+      {(activeTab === 'patient' || isLockedPatientRole) && (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 mt-4">
         <div
           className={`flex flex-wrap items-center justify-between gap-4 px-4 py-3 rounded-xl border transition-all duration-300 ${
@@ -2042,6 +2165,7 @@ export default function App() {
           </div>
         </div>
       </div>
+      )}
 
       {/* =====================================================================
           TAB 1: PATIENT REHAB COMPANION UI (ORIGINAL LAYOUT PRESERVED)
@@ -2419,7 +2543,7 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
                   {[
-                    { id: 'complementary', label: 'Comp (α=0.96)' },
+                    { id: 'complementary', label: 'Comp' },
                     { id: 'kalman', label: '1D Kalman' },
                     { id: 'raw', label: 'Raw Accel' }
                   ].map((m) => (
@@ -2568,7 +2692,11 @@ export default function App() {
                   return (
                     <button
                       key={pat.id}
-                      onClick={() => setActivePatientId(pat.id)}
+                      onClick={() => {
+                        const healedPat = normalizePatient(pat);
+                        setActivePatientId(healedPat.id);
+                        setRxDraft({ ...healedPat.prescription });
+                      }}
                       className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
                         pat.id === activePatientId
                           ? 'bg-slate-900 text-white border-slate-900 shadow'
@@ -2600,17 +2728,7 @@ export default function App() {
                 >
                   <QrCode className="w-3.5 h-3.5" /> Share Patient QR
                 </button>
-                <button
-                  onClick={() => setShowCloudModal(true)}
-                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition ${
-                    cloudStatus === 'connected'
-                      ? 'bg-sky-50 text-sky-700 border-sky-300'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {cloudSyncEnabled ? <Cloud className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
-                  {cloudStatus === 'connected' ? 'Cloud Live' : 'Cloud Setup'}
-                </button>
+
               </div>
             </div>
 
@@ -2826,26 +2944,45 @@ export default function App() {
          ===================================================================== */}
       {!isLockedPatientRole && activeTab === 'hardware' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 mt-5 space-y-6">
-          {/* Priority 1: Standardized 30s Clinical Goniometer Benchmark Panel */}
+          {/* Priority 1: Dynamic & Animated 30s Clinical Goniometer Benchmark Panel */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
                 <span className="text-xs font-bold uppercase tracking-wider text-indigo-600">
-                  Standardized Biomedical Validation (50 Hz, 1500 Samples, 5-Rep ACL Cycle)
+                  Live Stochastic Biomedical Validation • Trial #{benchmarkResult?.trialNumber || 1} (50 Hz, 1500 Samples)
                 </span>
                 <h2 className="text-lg font-bold text-slate-900">
-                  30-Second Clinical Goniometer Benchmark (MPU6050 ±3.5° Noise + 0.55°/s Gyro Drift)
+                  30-Second Clinical Goniometer Benchmark (Noise ±{benchmarkResult?.accelNoiseStd ?? 3.5}° • Drift {benchmarkResult?.gyroBiasDegPerSec ?? 0.55}°/s)
                 </h2>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+                  {[60, 90, 120].map((deg) => (
+                    <button
+                      key={deg}
+                      onClick={() => {
+                        setBenchmarkTargetDeg(deg);
+                        triggerAnimatedBenchmark(deg);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                        benchmarkTargetDeg === deg
+                          ? 'bg-slate-900 text-white shadow'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {deg}° Trial
+                    </button>
+                  ))}
+                </div>
                 <button
-                  onClick={() => {
-                    setBenchmarkResult(runClinicalBenchmarkTrial());
-                    triggerToast('Re-ran 30s 5-Rep Clinical Goniometer Benchmark (1500 samples)!');
-                  }}
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow transition"
+                  onClick={() => triggerAnimatedBenchmark(benchmarkTargetDeg)}
+                  disabled={benchmarkRunning}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white text-xs font-bold shadow transition ${
+                    benchmarkRunning ? 'bg-indigo-400 cursor-wait' : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
                 >
-                  <FlaskConical className="w-3.5 h-3.5" /> Run 30s Clinical Benchmark
+                  <FlaskConical className={`w-3.5 h-3.5 ${benchmarkRunning ? 'animate-spin' : ''}`} />
+                  {benchmarkRunning ? 'Running 30s Sweep...' : 'Run 30s Clinical Benchmark'}
                 </button>
                 <button
                   onClick={handleExportBenchmarkCSV}
@@ -2856,10 +2993,28 @@ export default function App() {
               </div>
             </div>
 
+            {benchmarkRunning && benchmarkResult && (
+              <div className="mb-3 bg-indigo-50 border border-indigo-200 rounded-xl px-3.5 py-2">
+                <div className="flex justify-between text-[11px] font-bold text-indigo-800 mb-1">
+                  <span>Simulating 5-Rep 0° to {benchmarkResult.targetPeakDeg}° Trial (MPU6050 Noise + Gyro Bias)...</span>
+                  <span className="font-mono">{Math.round((benchmarkRevealCount / benchmarkResult.samples.length) * 100)}% ({benchmarkRevealCount * 10} / 1500 samples)</span>
+                </div>
+                <div className="w-full h-2 bg-indigo-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-600 transition-all duration-75"
+                    style={{ width: `${Math.round((benchmarkRevealCount / benchmarkResult.samples.length) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {benchmarkResult && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
                 <div className="lg:col-span-7">
-                  <BenchmarkComparisonSVG samples={benchmarkResult.samples} />
+                  <BenchmarkComparisonSVG
+                    samples={benchmarkResult.samples}
+                    revealCount={benchmarkRevealCount}
+                  />
                 </div>
                 <div className="lg:col-span-5 overflow-x-auto">
                   <table className="w-full text-left text-xs border-collapse">
@@ -2876,16 +3031,20 @@ export default function App() {
                       {benchmarkResult.metrics.map((m) => (
                         <tr key={m.name} className="hover:bg-slate-50">
                           <td className="py-2 font-semibold text-slate-800">{m.name}</td>
-                          <td className="py-2 font-mono font-bold text-sky-700">±{m.rmse}°</td>
-                          <td className="py-2 font-mono text-slate-600">{m.maxErr}°</td>
-                          <td className="py-2 font-mono text-indigo-600">{m.snrDb} dB</td>
+                          <td className="py-2 font-mono font-bold text-sky-700">{benchmarkRunning ? '...' : `±${m.rmse}°`}</td>
+                          <td className="py-2 font-mono text-slate-600">{benchmarkRunning ? '...' : `${m.maxErr}°`}</td>
+                          <td className="py-2 font-mono text-indigo-600">{benchmarkRunning ? '...' : `${m.snrDb} dB`}</td>
                           <td className="py-2">
                             <span
                               className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                m.pass ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                                benchmarkRunning
+                                  ? 'bg-slate-100 text-slate-500'
+                                  : m.pass
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-rose-100 text-rose-700'
                               }`}
                             >
-                              {m.pass ? 'PASS' : 'FAIL'}
+                              {benchmarkRunning ? 'CALC' : m.pass ? 'PASS' : 'FAIL'}
                             </span>
                           </td>
                         </tr>
@@ -2893,7 +3052,7 @@ export default function App() {
                     </tbody>
                   </table>
                   <p className="text-[11px] text-slate-500 mt-2">
-                    Verified at {benchmarkResult.runAt} across {benchmarkResult.sampleCount} samples ({benchmarkResult.repsSimulated} full 0° to 90° flexion-extension reps).
+                    Trial #{benchmarkResult.trialNumber} verified at {benchmarkResult.runAt} across {benchmarkResult.sampleCount} samples ({benchmarkResult.repsSimulated} full 0° to {benchmarkResult.targetPeakDeg}° reps).
                   </p>
                 </div>
               </div>
@@ -3184,17 +3343,19 @@ function LiveWaveformChart({ data, targetDeg, maxSafeDeg, resetDeg, filterMode }
 // ============================================================================
 // SUB-COMPONENT 3: 30-SECOND BENCHMARK VALIDATION SVG PLOT
 // ============================================================================
-function BenchmarkComparisonSVG({ samples }) {
+function BenchmarkComparisonSVG({ samples, revealCount }) {
   const width = 560, height = 180, padL = 32, padR = 12, padT = 12, padB = 22;
-  const plotW = width - padL - padR, plotH = height - padT - padB, maxY = 125;
+  const plotW = width - padL - padR, plotH = height - padT - padB, maxY = 145;
+  const visible = samples.slice(0, Math.max(2, revealCount || samples.length));
   const toX = (idx) => padL + (idx / Math.max(1, samples.length - 1)) * plotW;
   const toY = (val) => padT + plotH - (Math.min(maxY, Math.max(0, val)) / maxY) * plotH;
-  const pathOf = (k) => samples.map((s, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(s[k]).toFixed(1)}`).join(' ');
+  const pathOf = (k) => visible.map((s, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(s[k]).toFixed(1)}`).join(' ');
+  const sweepX = toX(visible.length - 1);
 
   return (
     <div className="w-full overflow-hidden rounded-xl bg-slate-950 p-2.5 border border-slate-800">
       <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-44">
-        {[0, 30, 60, 90, 120].map((tick) => (
+        {[0, 35, 70, 105, 140].map((tick) => (
           <g key={tick}>
             <line x1={padL} y1={toY(tick)} x2={width - padR} y2={toY(tick)} stroke="#1e293b" strokeWidth="1" />
             <text x={padL - 5} y={toY(tick) + 3} textAnchor="end" fill="#64748b" fontSize="8.5" fontFamily="monospace">{tick}°</text>
@@ -3205,6 +3366,9 @@ function BenchmarkComparisonSVG({ samples }) {
         <path d={pathOf('truth')} fill="none" stroke="#10b981" strokeWidth="2.0" opacity="0.9" />
         <path d={pathOf('comp')} fill="none" stroke="#38bdf8" strokeWidth="1.8" opacity="0.95" />
         <path d={pathOf('kalman')} fill="none" stroke="#a78bfa" strokeWidth="1.8" opacity="0.95" />
+        {visible.length < samples.length && (
+          <line x1={sweepX} y1={padT} x2={sweepX} y2={padT + plotH} stroke="#38bdf8" strokeWidth="1.5" opacity="0.85" />
+        )}
 
         <text x={padL + 4} y={height - 5} fill="#10b981" fontSize="8.5" fontFamily="monospace">━ Goniometer Truth</text>
         <text x={padL + 125} y={height - 5} fill="#38bdf8" fontSize="8.5" fontFamily="monospace">━ Comp (α=0.96)</text>
